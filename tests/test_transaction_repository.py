@@ -1,0 +1,331 @@
+import sqlite3
+from dataclasses import replace
+from datetime import date
+
+import pytest
+
+from localfin.core.account import Account, AccountType
+from localfin.core.models.category import Category, CategoryType
+from localfin.core.models.transaction import Transaction, TransactionType
+from localfin.db.migrations import run_migrations
+from localfin.db.repositories.accounts import AccountRepository
+from localfin.db.repositories.categories import CategoryRepository
+from localfin.db.repositories.errors import RecordNotFoundError
+from localfin.db.repositories.transactions import TransactionRepository
+
+
+@pytest.fixture
+def finance_db():
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+
+    run_migrations(connection)
+
+    accounts = AccountRepository(connection)
+    categories = CategoryRepository(connection)
+    transactions = TransactionRepository(connection)
+
+    main_account = Account(
+        name="Main Bank",
+        account_type=AccountType.BANK,
+        currency="INR",
+        opening_balance=100000,
+    )
+
+    savings_account = Account(
+        name="Savings",
+        account_type=AccountType.BANK,
+        currency="INR",
+    )
+
+    yen_account = Account(
+        name="Japan Account",
+        account_type=AccountType.BANK,
+        currency="JPY",
+    )
+
+    for account in (main_account, savings_account, yen_account):
+        accounts.create(account)
+
+    salary = Category("Salary", CategoryType.INCOME)
+    food = Category("Food", CategoryType.EXPENSE)
+
+    categories.create(salary)
+    categories.create(food)
+
+    yield {
+        "connection": connection,
+        "accounts": accounts,
+        "categories": categories,
+        "transactions": transactions,
+        "main": main_account,
+        "savings": savings_account,
+        "yen": yen_account,
+        "salary": salary,
+        "food": food,
+    }
+
+    connection.close()
+
+
+def make_expense(finance_db, **overrides):
+    values = {
+        "account_id": finance_db["main"].id,
+        "category_id": finance_db["food"].id,
+        "transaction_type": TransactionType.EXPENSE,
+        "amount": 15000,
+        "currency": "INR",
+        "description": "Groceries",
+        "transaction_date": date(2026, 12, 17),
+    }
+    values.update(overrides)
+
+    return Transaction(**values)
+
+
+def test_transaction_create_and_retrieve(finance_db):
+    repository = finance_db["transactions"]
+    transaction = make_expense(finance_db)
+
+    repository.create(transaction)
+
+    retrieved = repository.get_by_id(transaction.id)
+
+    assert retrieved == transaction
+
+
+def test_missing_source_account_rejected(finance_db):
+    transaction = make_expense(
+        finance_db,
+        account_id="missing-account",
+    )
+
+    with pytest.raises(RecordNotFoundError):
+        finance_db["transactions"].create(transaction)
+
+
+def test_transaction_currency_must_match_account(finance_db):
+    transaction = make_expense(
+        finance_db,
+        currency="JPY",
+    )
+
+    with pytest.raises(ValueError, match="currency"):
+        finance_db["transactions"].create(transaction)
+
+
+def test_missing_category_rejected(finance_db):
+    transaction = make_expense(
+        finance_db,
+        category_id="missing-category",
+    )
+
+    with pytest.raises(RecordNotFoundError):
+        finance_db["transactions"].create(transaction)
+
+
+def test_category_type_must_match_transaction(finance_db):
+    transaction = make_expense(
+        finance_db,
+        category_id=finance_db["salary"].id,
+    )
+
+    with pytest.raises(ValueError, match="category"):
+        finance_db["transactions"].create(transaction)
+
+
+def test_create_transfer(finance_db):
+    transaction = Transaction(
+        account_id=finance_db["main"].id,
+        destination_account_id=finance_db["savings"].id,
+        transaction_type=TransactionType.TRANSFER,
+        amount=25000,
+        currency="INR",
+        transaction_date=date(2026, 12, 17),
+    )
+
+    repository = finance_db["transactions"]
+    repository.create(transaction)
+
+    retrieved = repository.get_by_id(transaction.id)
+
+    assert retrieved is not None
+    assert retrieved == transaction
+    assert retrieved.destination_account_id == finance_db["savings"].id
+
+
+def test_missing_destination_account_rejected(finance_db):
+    transaction = Transaction(
+        account_id=finance_db["main"].id,
+        destination_account_id="missing-account",
+        transaction_type=TransactionType.TRANSFER,
+        amount=25000,
+        currency="INR",
+        transaction_date=date(2026, 12, 17),
+    )
+
+    with pytest.raises(RecordNotFoundError):
+        finance_db["transactions"].create(transaction)
+
+
+def test_cross_currency_transfer_rejected(finance_db):
+    transaction = Transaction(
+        account_id=finance_db["main"].id,
+        destination_account_id=finance_db["yen"].id,
+        transaction_type=TransactionType.TRANSFER,
+        amount=25000,
+        currency="INR",
+        transaction_date=date(2026, 12, 17),
+    )
+
+    with pytest.raises(ValueError, match="Cross-currency"):
+        finance_db["transactions"].create(transaction)
+
+
+def test_list_filter_by_transaction_type(finance_db):
+    repository = finance_db["transactions"]
+
+    expense = make_expense(finance_db)
+    income = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+    )
+
+    repository.create(expense)
+    repository.create(income)
+
+    results = repository.list_all(transaction_type=TransactionType.INCOME)
+
+    assert len(results) == 1
+    assert results[0].id == income.id
+
+
+def test_list_filter_by_date_range(finance_db):
+    repository = finance_db["transactions"]
+
+    older = make_expense(
+        finance_db,
+        transaction_date=date(2026, 12, 10),
+    )
+    newer = make_expense(
+        finance_db,
+        transaction_date=date(2026, 12, 17),
+    )
+
+    repository.create(older)
+    repository.create(newer)
+
+    results = repository.list_all(
+        start_date=date(2026, 12, 15),
+        end_date=date(2026, 12, 20),
+    )
+
+    assert len(results) == 1
+    assert results[0].id == newer.id
+
+
+def test_account_filter_includes_both_sides_of_transfer(finance_db):
+    repository = finance_db["transactions"]
+
+    outgoing = Transaction(
+        account_id=finance_db["main"].id,
+        destination_account_id=finance_db["savings"].id,
+        transaction_type=TransactionType.TRANSFER,
+        amount=10000,
+        currency="INR",
+        transaction_date=date(2026, 12, 17),
+    )
+
+    incoming = Transaction(
+        account_id=finance_db["savings"].id,
+        destination_account_id=finance_db["main"].id,
+        transaction_type=TransactionType.TRANSFER,
+        amount=5000,
+        currency="INR",
+        transaction_date=date(2026, 12, 16),
+    )
+
+    repository.create(outgoing)
+    repository.create(incoming)
+
+    results = repository.list_all(account_id=finance_db["main"].id)
+
+    assert {item.id for item in results} == {
+        outgoing.id,
+        incoming.id,
+    }
+
+
+def test_list_filter_by_category(finance_db):
+    repository = finance_db["transactions"]
+    transaction = make_expense(finance_db)
+
+    repository.create(transaction)
+
+    results = repository.list_all(category_id=finance_db["food"].id)
+
+    assert len(results) == 1
+    assert results[0].id == transaction.id
+
+
+def test_list_pagination(finance_db):
+    repository = finance_db["transactions"]
+
+    for day in range(1, 4):
+        repository.create(
+            make_expense(
+                finance_db,
+                transaction_date=date(2026, 12, day),
+            )
+        )
+
+    first_page = repository.list_all(limit=2)
+    second_page = repository.list_all(limit=2, offset=2)
+
+    assert len(first_page) == 2
+    assert len(second_page) == 1
+
+
+def test_invalid_date_range_rejected(finance_db):
+    with pytest.raises(ValueError, match="start_date"):
+        finance_db["transactions"].list_all(
+            start_date=date(2026, 12, 20),
+            end_date=date(2026, 12, 10),
+        )
+
+
+def test_invalid_limit_rejected(finance_db):
+    with pytest.raises(ValueError):
+        finance_db["transactions"].list_all(limit=0)
+
+
+def test_update_transaction_preserves_creation_timestamp(finance_db):
+    repository = finance_db["transactions"]
+
+    original = make_expense(finance_db)
+    repository.create(original)
+
+    updated = replace(
+        original,
+        amount=20000,
+        description="Updated groceries",
+    )
+
+    returned = repository.update(updated)
+
+    retrieved = repository.get_by_id(original.id)
+
+    assert retrieved is not None
+    assert returned == retrieved
+    assert retrieved.amount == 20000
+    assert retrieved.description == "Updated groceries"
+    assert retrieved.created_at == original.created_at
+
+
+def test_update_missing_transaction_rejected(finance_db):
+    transaction = make_expense(finance_db)
+
+    with pytest.raises(RecordNotFoundError):
+        finance_db["transactions"].update(transaction)

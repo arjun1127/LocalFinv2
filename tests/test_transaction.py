@@ -134,3 +134,19 @@ def test_transaction_is_immutable():
 
     with pytest.raises(AttributeError):
         target.amount = 20000
+
+
+def test_transaction_cannot_reverse_or_correct_itself():
+    with pytest.raises(ValueError, match="reverse itself"):
+        make_transaction(id="tx-1", reversal_of_id="tx-1")
+
+    with pytest.raises(ValueError, match="correct itself"):
+        make_transaction(id="tx-2", corrects_transaction_id="tx-2")
+
+
+def test_transaction_cannot_be_both_reversal_and_correction():
+    with pytest.raises(ValueError, match="both a reversal and a correction"):
+        make_transaction(
+            reversal_of_id="tx-1",
+            corrects_transaction_id="tx-2",
+        )

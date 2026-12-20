@@ -179,11 +179,206 @@ def migration_2(connection: sqlite3.Connection) -> None:
     )
 
 
-CURRENT_VERSION = 2
+def migration_3(connection: sqlite3.Connection) -> None:
+    """Add transaction reversal links and append-only audit history."""
+
+    connection.executescript(
+        """
+        BEGIN IMMEDIATE;
+
+        ALTER TABLE transactions
+        ADD COLUMN reversal_of_id TEXT
+        REFERENCES transactions(id) ON DELETE RESTRICT;
+
+        ALTER TABLE transactions
+        ADD COLUMN corrects_transaction_id TEXT
+        REFERENCES transactions(id) ON DELETE RESTRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS
+        idx_transactions_reversal_of_unique
+        ON transactions(reversal_of_id)
+        WHERE reversal_of_id IS NOT NULL;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS
+        idx_transactions_corrects_unique
+        ON transactions(corrects_transaction_id)
+        WHERE corrects_transaction_id IS NOT NULL;
+
+        CREATE TRIGGER IF NOT EXISTS validate_transaction_lineage_insert
+        BEFORE INSERT ON transactions
+        FOR EACH ROW
+        WHEN
+            (
+                NEW.reversal_of_id IS NOT NULL
+                AND NEW.corrects_transaction_id IS NOT NULL
+            )
+            OR NEW.reversal_of_id = NEW.id
+            OR NEW.corrects_transaction_id = NEW.id
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'Invalid transaction lineage configuration'
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS validate_transaction_lineage_update
+        BEFORE UPDATE OF
+            id,
+            reversal_of_id,
+            corrects_transaction_id
+        ON transactions
+        FOR EACH ROW
+        WHEN
+            (
+                NEW.reversal_of_id IS NOT NULL
+                AND NEW.corrects_transaction_id IS NOT NULL
+            )
+            OR NEW.reversal_of_id = NEW.id
+            OR NEW.corrects_transaction_id = NEW.id
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'Invalid transaction lineage configuration'
+            );
+        END;
+
+        CREATE TABLE IF NOT EXISTS transaction_audit (
+            id TEXT PRIMARY KEY,
+            transaction_id TEXT NOT NULL,
+            event_type TEXT NOT NULL
+                CHECK (
+                    event_type IN (
+                        'created',
+                        'reversed',
+                        'corrected'
+                    )
+                ),
+            related_transaction_id TEXT,
+            reason TEXT,
+            snapshot_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (transaction_id)
+                REFERENCES transactions(id)
+                ON DELETE RESTRICT,
+            FOREIGN KEY (related_transaction_id)
+                REFERENCES transactions(id)
+                ON DELETE RESTRICT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_transaction_audit_transaction
+            ON transaction_audit(transaction_id);
+
+        CREATE INDEX IF NOT EXISTS idx_transaction_audit_related
+            ON transaction_audit(related_transaction_id);
+
+        CREATE TRIGGER IF NOT EXISTS prevent_transaction_audit_update
+        BEFORE UPDATE ON transaction_audit
+        FOR EACH ROW
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'transaction_audit is append-only'
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS prevent_transaction_audit_delete
+        BEFORE DELETE ON transaction_audit
+        FOR EACH ROW
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'transaction_audit is append-only'
+            );
+        END;
+
+        PRAGMA user_version = 3;
+
+        COMMIT;
+        """
+    )
+
+
+def migration_4(connection: sqlite3.Connection) -> None:
+    """Enforce transaction immutability and lock historical account/category fields."""
+
+    connection.executescript(
+        """
+        BEGIN IMMEDIATE;
+
+        -- Posted transactions cannot be updated.
+        CREATE TRIGGER IF NOT EXISTS protect_transactions_update
+        BEFORE UPDATE ON transactions
+        FOR EACH ROW
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'Posted transactions are immutable and cannot be updated'
+            );
+        END;
+
+        -- Posted transactions cannot be deleted.
+        CREATE TRIGGER IF NOT EXISTS protect_transactions_delete
+        BEFORE DELETE ON transactions
+        FOR EACH ROW
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'Posted transactions cannot be deleted'
+            );
+        END;
+
+        -- Opening balances and currency cannot change after transactions.
+        CREATE TRIGGER IF NOT EXISTS protect_account_financial_history
+        BEFORE UPDATE OF opening_balance, currency ON accounts
+        FOR EACH ROW
+        WHEN (
+            NEW.opening_balance != OLD.opening_balance
+            OR NEW.currency != OLD.currency
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM transactions
+            WHERE account_id = OLD.id
+               OR destination_account_id = OLD.id
+        )
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'Account opening balance and currency are locked after transactions exist'
+            );
+        END;
+
+        -- A category's classification cannot change after use.
+        CREATE TRIGGER IF NOT EXISTS protect_category_type
+        BEFORE UPDATE OF category_type ON categories
+        FOR EACH ROW
+        WHEN NEW.category_type != OLD.category_type
+        AND EXISTS (
+            SELECT 1
+            FROM transactions
+            WHERE category_id = OLD.id
+        )
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'Category type is locked after transactions exist'
+            );
+        END;
+
+        PRAGMA user_version = 4;
+
+        COMMIT;
+        """
+    )
+
+
+CURRENT_VERSION = 4
 
 MIGRATIONS = {
     1: migration_1,
     2: migration_2,
+    3: migration_3,
+    4: migration_4,
 }
 
 

@@ -1,10 +1,11 @@
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import date
 
 import pytest
 
-from localfin.core.account import Account, AccountType
+from localfin.core.models.account import Account, AccountType
 from localfin.core.models.category import Category, CategoryType
 from localfin.core.models.transaction import Transaction, TransactionType
 from localfin.db.migrations import run_migrations
@@ -301,9 +302,8 @@ def test_invalid_limit_rejected(finance_db):
         finance_db["transactions"].list_all(limit=0)
 
 
-def test_update_transaction_preserves_creation_timestamp(finance_db):
+def test_posted_transaction_update_is_rejected(finance_db):
     repository = finance_db["transactions"]
-
     original = make_expense(finance_db)
     repository.create(original)
 
@@ -313,19 +313,107 @@ def test_update_transaction_preserves_creation_timestamp(finance_db):
         description="Updated groceries",
     )
 
-    returned = repository.update(updated)
+    with pytest.raises(ValueError, match="immutable"):
+        repository.update(updated)
 
     retrieved = repository.get_by_id(original.id)
-
-    assert retrieved is not None
-    assert returned == retrieved
-    assert retrieved.amount == 20000
-    assert retrieved.description == "Updated groceries"
-    assert retrieved.created_at == original.created_at
+    assert retrieved == original
 
 
 def test_update_missing_transaction_rejected(finance_db):
     transaction = make_expense(finance_db)
 
-    with pytest.raises(RecordNotFoundError):
+    with pytest.raises(ValueError, match="immutable"):
         finance_db["transactions"].update(transaction)
+
+
+def test_transaction_creation_generates_audit_event(finance_db):
+    repository = finance_db["transactions"]
+    transaction = make_expense(finance_db)
+
+    repository.create(transaction)
+
+    history = repository.get_audit_history(transaction.id)
+
+    assert len(history) == 1
+    assert history[0]["event_type"] == "created"
+    assert history[0]["reason"] is None
+
+    snapshot = json.loads(history[0]["snapshot_json"])
+    assert snapshot["id"] == transaction.id
+    assert snapshot["amount"] == transaction.amount
+    assert snapshot["currency"] == transaction.currency
+
+
+def test_reversal_requires_a_reason(finance_db):
+    repository = finance_db["transactions"]
+    original = make_expense(finance_db)
+    repository.create(original)
+
+    reversal = Transaction(
+        account_id=original.account_id,
+        category_id=original.category_id,
+        transaction_type=original.transaction_type,
+        amount=original.amount,
+        currency=original.currency,
+        transaction_date=date(2026, 12, 18),
+        reversal_of_id=original.id,
+    )
+
+    with pytest.raises(ValueError, match="audit reason"):
+        repository.create(reversal)
+
+
+def test_reversal_creates_linked_record_and_audit_events(finance_db):
+    repository = finance_db["transactions"]
+    original = make_expense(finance_db)
+    repository.create(original)
+
+    reversal = Transaction(
+        account_id=original.account_id,
+        category_id=original.category_id,
+        transaction_type=original.transaction_type,
+        amount=original.amount,
+        currency=original.currency,
+        transaction_date=date(2026, 12, 18),
+        reversal_of_id=original.id,
+    )
+
+    repository.create(reversal, audit_reason="Duplicate charge")
+
+    assert repository.get_reversal_for(original.id) == reversal
+
+    original_history = repository.get_audit_history(original.id)
+    assert [row["event_type"] for row in original_history] == ["created", "reversed"]
+    assert original_history[1]["related_transaction_id"] == reversal.id
+    assert original_history[1]["reason"] == "Duplicate charge"
+
+
+def test_cannot_correct_already_reversed_transaction(finance_db):
+    repository = finance_db["transactions"]
+    original = make_expense(finance_db)
+    repository.create(original)
+
+    reversal = Transaction(
+        account_id=original.account_id,
+        category_id=original.category_id,
+        transaction_type=original.transaction_type,
+        amount=original.amount,
+        currency=original.currency,
+        transaction_date=date(2026, 12, 18),
+        reversal_of_id=original.id,
+    )
+    repository.create(reversal, audit_reason="Void transaction")
+
+    correction = Transaction(
+        account_id=original.account_id,
+        category_id=original.category_id,
+        transaction_type=original.transaction_type,
+        amount=12000,
+        currency=original.currency,
+        transaction_date=date(2026, 12, 18),
+        corrects_transaction_id=original.id,
+    )
+
+    with pytest.raises(ValueError, match="reversed transaction cannot be corrected"):
+        repository.create(correction, audit_reason="Replace amount")

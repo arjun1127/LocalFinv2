@@ -2,7 +2,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from localfin.core.account import Account
+from localfin.core.models.account import Account
 from localfin.core.money import Money
 from localfin.db.repositories.accounts import AccountRepository
 from localfin.db.repositories.errors import RecordNotFoundError
@@ -63,34 +63,49 @@ class BalanceService:
         query = """
             SELECT COALESCE(
                 SUM(
+                    (
+                        CASE
+                            WHEN t.account_id = ?
+                                AND t.transaction_type = 'income'
+                            THEN t.amount
+
+                            WHEN t.account_id = ?
+                                AND t.transaction_type IN ('expense', 'transfer')
+                            THEN -t.amount
+
+                            WHEN t.destination_account_id = ?
+                                AND t.transaction_type = 'transfer'
+                            THEN t.amount
+
+                            ELSE 0
+                        END
+                    )
+                    *
                     CASE
-                        WHEN transaction_type = 'income' AND account_id = ? THEN amount
-                        WHEN transaction_type = 'expense' AND account_id = ? THEN -amount
-                        WHEN transaction_type = 'transfer' AND account_id = ? THEN -amount
-                        WHEN transaction_type = 'transfer' AND destination_account_id = ? THEN amount
-                        ELSE 0
+                        WHEN t.reversal_of_id IS NOT NULL THEN -1
+                        ELSE 1
                     END
                 ),
                 0
-            ) AS net_change
-            FROM transactions
-            WHERE (account_id = ? OR destination_account_id = ?)
+            ) AS net_movement
+            FROM transactions t
+            WHERE (t.account_id = ? OR t.destination_account_id = ?)
         """
-        parameters: list[str] = [account.id] * 6
+        parameters: list[str] = [account.id] * 5
 
         if as_of is not None:
-            query += " AND transaction_date <= ?"
+            query += " AND t.transaction_date <= ?"
             parameters.append(as_of.isoformat())
 
-        net_change = self._connection.execute(query, parameters).fetchone()[
-            "net_change"
+        net_movement = self._connection.execute(query, parameters).fetchone()[
+            "net_movement"
         ]
 
         return AccountBalance(
             account_id=account.id,
             account_name=account.name,
             balance=Money(
-                minor_units=account.opening_balance + net_change,
+                minor_units=account.opening_balance + net_movement,
                 currency=account.currency,
             ),
             as_of=as_of,

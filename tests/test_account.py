@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from localfin.core.account import Account, AccountType
+from localfin.core.models.account import Account, AccountType
 
 
 def test_create_bank_account():

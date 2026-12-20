@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from localfin!")
+"""LocalFin: A local-first personal finance application."""

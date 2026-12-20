@@ -1,7 +1,7 @@
 import sqlite3
 from datetime import datetime
 
-from localfin.core.account import Account, AccountType
+from localfin.core.models.account import Account, AccountType
 from localfin.db.repositories.errors import RecordNotFoundError
 
 
@@ -82,7 +82,10 @@ class AccountRepository:
         if existing is None:
             raise RecordNotFoundError(f"Account not found: {account.id}")
 
-        if existing.currency != account.currency:
+        if (
+            existing.currency != account.currency
+            or existing.opening_balance != account.opening_balance
+        ):
             has_transactions = self._connection.execute(
                 """
                 SELECT EXISTS (
@@ -97,8 +100,8 @@ class AccountRepository:
 
             if has_transactions:
                 raise ValueError(
-                    "Cannot change account currency after transactions "
-                    "have been recorded. Create a new account instead."
+                    "Cannot change account currency or opening balance "
+                    "after transactions have been recorded."
                 )
 
         self._connection.execute(

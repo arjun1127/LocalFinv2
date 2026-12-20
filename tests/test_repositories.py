@@ -3,7 +3,7 @@ from datetime import date
 
 import pytest
 
-from localfin.core.account import Account, AccountType
+from localfin.core.models.account import Account, AccountType
 from localfin.core.models.category import Category, CategoryType
 from localfin.core.models.transaction import (
     Transaction,
@@ -278,3 +278,146 @@ def test_category_type_cannot_change_after_transactions(connection):
 
     with pytest.raises(ValueError, match="Cannot change category type"):
         categories.update(updated)
+
+
+def test_account_opening_balance_cannot_change_after_transactions(connection):
+    accounts = AccountRepository(connection)
+    transactions = TransactionRepository(connection)
+    account = Account("Savings", AccountType.BANK)
+    accounts.create(account)
+
+    transactions.create(
+        Transaction(
+            account_id=account.id,
+            transaction_type=TransactionType.EXPENSE,
+            amount=10000,
+            currency="INR",
+            transaction_date=date(2026, 12, 18),
+        )
+    )
+
+    updated = Account(
+        id=account.id,
+        name=account.name,
+        account_type=account.account_type,
+        currency=account.currency,
+        opening_balance=50000,
+        created_at=account.created_at,
+    )
+
+    with pytest.raises(ValueError, match="opening balance"):
+        accounts.update(updated)
+
+
+def test_database_blocks_account_balance_change(connection):
+    accounts = AccountRepository(connection)
+    transactions = TransactionRepository(connection)
+    account = Account("Savings", AccountType.BANK)
+    accounts.create(account)
+
+    transactions.create(
+        Transaction(
+            account_id=account.id,
+            transaction_type=TransactionType.EXPENSE,
+            amount=10000,
+            currency="INR",
+            transaction_date=date(2026, 12, 18),
+        )
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="locked"):
+        connection.execute(
+            "UPDATE accounts SET opening_balance = 50000 WHERE id = ?",
+            (account.id,),
+        )
+
+
+def test_database_blocks_account_currency_change(connection):
+    accounts = AccountRepository(connection)
+    transactions = TransactionRepository(connection)
+    account = Account("Savings", AccountType.BANK, currency="INR")
+    accounts.create(account)
+
+    transactions.create(
+        Transaction(
+            account_id=account.id,
+            transaction_type=TransactionType.EXPENSE,
+            amount=10000,
+            currency="INR",
+            transaction_date=date(2026, 12, 18),
+        )
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="locked"):
+        connection.execute(
+            "UPDATE accounts SET currency = 'JPY' WHERE id = ?",
+            (account.id,),
+        )
+
+
+def test_database_blocks_category_type_change(connection):
+    accounts = AccountRepository(connection)
+    categories = CategoryRepository(connection)
+    transactions = TransactionRepository(connection)
+
+    account = Account("Savings", AccountType.BANK)
+    category = Category("Food", CategoryType.EXPENSE)
+    accounts.create(account)
+    categories.create(category)
+
+    transactions.create(
+        Transaction(
+            account_id=account.id,
+            category_id=category.id,
+            transaction_type=TransactionType.EXPENSE,
+            amount=10000,
+            currency="INR",
+            transaction_date=date(2026, 12, 18),
+        )
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="locked"):
+        connection.execute(
+            "UPDATE categories SET category_type = 'income' WHERE id = ?",
+            (category.id,),
+        )
+
+
+def test_database_blocks_transaction_update(connection):
+    account = Account("Main Bank", AccountType.BANK)
+    AccountRepository(connection).create(account)
+
+    transaction = Transaction(
+        account_id=account.id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=10000,
+        currency="INR",
+        transaction_date=date(2026, 12, 18),
+    )
+    TransactionRepository(connection).create(transaction)
+
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        connection.execute(
+            "UPDATE transactions SET amount = 20000 WHERE id = ?",
+            (transaction.id,),
+        )
+
+
+def test_database_blocks_transaction_delete(connection):
+    account = Account("Main Bank", AccountType.BANK)
+    AccountRepository(connection).create(account)
+
+    transaction = Transaction(
+        account_id=account.id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=10000,
+        currency="INR",
+        transaction_date=date(2026, 12, 18),
+    )
+    TransactionRepository(connection).create(transaction)
+
+    with pytest.raises(sqlite3.IntegrityError, match="deleted"):
+        connection.execute(
+            "DELETE FROM transactions WHERE id = ?",
+            (transaction.id,),
+        )

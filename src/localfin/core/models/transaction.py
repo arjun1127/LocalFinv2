@@ -24,6 +24,8 @@ class Transaction:
     description: str = ""
     id: str = ""
     created_at: datetime | None = None
+    reversal_of_id: str | None = None
+    corrects_transaction_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.account_id, str) or not self.account_id.strip():
@@ -92,3 +94,26 @@ class Transaction:
             or self.created_at.utcoffset() is None
         ):
             raise ValueError("created_at must be a timezone-aware datetime")
+
+        if self.reversal_of_id is not None:
+            if (
+                not isinstance(self.reversal_of_id, str)
+                or not self.reversal_of_id.strip()
+            ):
+                raise ValueError("reversal_of_id must be a non-empty string or None")
+            if self.reversal_of_id == self.id:
+                raise ValueError("A transaction cannot reverse itself")
+
+        if self.corrects_transaction_id is not None:
+            if (
+                not isinstance(self.corrects_transaction_id, str)
+                or not self.corrects_transaction_id.strip()
+            ):
+                raise ValueError(
+                    "corrects_transaction_id must be a non-empty string or None"
+                )
+            if self.corrects_transaction_id == self.id:
+                raise ValueError("A transaction cannot correct itself")
+
+        if self.reversal_of_id is not None and self.corrects_transaction_id is not None:
+            raise ValueError("A transaction cannot be both a reversal and a correction")

@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from localfin.core.account import Account, AccountType
+from localfin.core.models.account import Account, AccountType
 from localfin.core.models.transaction import Transaction, TransactionType
 from localfin.core.money import Money
 from localfin.core.services.balance_service import BalanceService
@@ -11,6 +11,7 @@ from localfin.core.services.finance_service import FinanceService
 from localfin.db.migrations import run_migrations
 from localfin.db.repositories.accounts import AccountRepository
 from localfin.db.repositories.errors import RecordNotFoundError
+from localfin.db.repositories.transactions import TransactionRepository
 
 
 @pytest.fixture
@@ -283,3 +284,236 @@ def test_transfer_rolls_back_with_database_transaction(finance_db):
     ).fetchone()[0]
 
     assert count == 0
+
+
+def test_reversal_inverts_balance_effect(finance_db):
+    original = add_transaction(
+        finance_db,
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=20000,
+        transaction_date=date(2026, 12, 10),
+    )
+
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("800.00", "INR")
+
+    reversal = Transaction(
+        account_id=original.account_id,
+        category_id=original.category_id,
+        transaction_type=original.transaction_type,
+        amount=original.amount,
+        currency=original.currency,
+        transaction_date=date(2026, 12, 11),
+        reversal_of_id=original.id,
+    )
+    TransactionRepository(finance_db["connection"]).create(
+        reversal,
+        audit_reason="Wrong amount",
+    )
+
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("1000.00", "INR")
+
+
+def test_reverse_expense_restores_balance(finance_db):
+    finance = finance_db["finance"]
+    original = add_transaction(
+        finance_db,
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=20000,
+        transaction_date=date(2026, 12, 10),
+    )
+
+    reversal = finance.reverse_transaction(
+        original.id,
+        reason="Duplicate charge",
+        reversal_date=date(2026, 12, 12),
+    )
+
+    assert reversal.reversal_of_id == original.id
+    assert reversal.amount == original.amount
+    assert reversal.transaction_type == TransactionType.EXPENSE
+    assert finance._transactions.get_by_id(original.id) == original
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("1000.00", "INR")
+
+
+def test_reverse_transfer_restores_both_balances(finance_db):
+    finance = finance_db["finance"]
+    transfer = finance.transfer_funds(
+        source_account_id=finance_db["main"].id,
+        destination_account_id=finance_db["savings"].id,
+        amount=Money.from_major("250.00", "INR"),
+        transaction_date=date(2026, 12, 10),
+    )
+
+    finance.reverse_transaction(
+        transfer.id,
+        reason="Sent to wrong account",
+        reversal_date=date(2026, 12, 11),
+    )
+
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("1000.00", "INR")
+    assert finance_db["balances"].get_balance(
+        finance_db["savings"].id
+    ).balance == Money.from_major("250.00", "INR")
+
+
+def test_reverse_rejects_missing_and_repeat_reversals(finance_db):
+    finance = finance_db["finance"]
+
+    with pytest.raises(RecordNotFoundError):
+        finance.reverse_transaction(
+            "missing-tx",
+            reason="Missing",
+            reversal_date=date(2026, 12, 11),
+        )
+
+    original = add_transaction(
+        finance_db,
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=10000,
+        transaction_date=date(2026, 12, 10),
+    )
+    reversal = finance.reverse_transaction(
+        original.id,
+        reason="Reversed once",
+        reversal_date=date(2026, 12, 11),
+    )
+
+    with pytest.raises(ValueError, match="already been reversed"):
+        finance.reverse_transaction(
+            original.id,
+            reason="Reverse again",
+            reversal_date=date(2026, 12, 12),
+        )
+
+    with pytest.raises(ValueError, match="cannot be reversed"):
+        finance.reverse_transaction(
+            reversal.id,
+            reason="Reverse the reversal",
+            reversal_date=date(2026, 12, 12),
+        )
+
+
+def test_correct_transaction_creates_reversal_and_replacement(finance_db):
+    finance = finance_db["finance"]
+    repository = finance._transactions
+    original = add_transaction(
+        finance_db,
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=20000,
+        transaction_date=date(2026, 12, 10),
+    )
+    replacement = Transaction(
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=15000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+        description="Corrected groceries",
+    )
+
+    reversal, persisted_replacement = finance.correct_transaction(
+        original.id,
+        replacement,
+        reason="Typo in receipt amount",
+        correction_date=date(2026, 12, 12),
+    )
+
+    assert reversal.reversal_of_id == original.id
+    assert persisted_replacement.corrects_transaction_id == original.id
+    assert repository.get_by_id(original.id) == original
+    assert repository.get_reversal_for(original.id) == reversal
+    assert repository.get_correction_for(original.id) == persisted_replacement
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("850.00", "INR")
+
+
+def test_correction_rolls_back_if_reversal_fails(
+    finance_db,
+    monkeypatch,
+):
+    finance = finance_db["finance"]
+    repository = finance._transactions
+
+    original = add_transaction(
+        finance_db,
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=15000,
+        transaction_date=date(2026, 12, 10),
+    )
+
+    replacement = Transaction(
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=10000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+        description="Replacement",
+    )
+
+    original_create = repository.create
+
+    def fail_on_reversal(transaction, *, audit_reason=None):
+        if transaction.reversal_of_id is not None:
+            raise RuntimeError("Simulated reversal failure")
+        return original_create(
+            transaction,
+            audit_reason=audit_reason,
+        )
+
+    monkeypatch.setattr(repository, "create", fail_on_reversal)
+
+    with pytest.raises(RuntimeError, match="Simulated reversal failure"):
+        finance.correct_transaction(
+            original.id,
+            replacement,
+            reason="Correction rollback test",
+            correction_date=date(2026, 12, 18),
+        )
+
+    assert repository.get_reversal_for(original.id) is None
+    assert repository.get_correction_for(original.id) is None
+
+    balance = finance_db["balances"].get_balance(finance_db["main"].id)
+    assert balance.balance == Money.from_major("850.00", "INR")
+
+
+def test_historical_balance_reflects_reversal_date(finance_db):
+    finance = finance_db["finance"]
+    original = add_transaction(
+        finance_db,
+        account_id=finance_db["main"].id,
+        transaction_type=TransactionType.EXPENSE,
+        amount=20000,
+        transaction_date=date(2026, 12, 10),
+    )
+    finance.reverse_transaction(
+        original.id,
+        reason="Reversed later",
+        reversal_date=date(2026, 12, 15),
+    )
+
+    before_reversal = finance_db["balances"].get_balance(
+        finance_db["main"].id,
+        as_of=date(2026, 12, 12),
+    )
+    after_reversal = finance_db["balances"].get_balance(
+        finance_db["main"].id,
+        as_of=date(2026, 12, 15),
+    )
+
+    assert before_reversal.balance == Money.from_major("800.00", "INR")
+    assert after_reversal.balance == Money.from_major("1000.00", "INR")

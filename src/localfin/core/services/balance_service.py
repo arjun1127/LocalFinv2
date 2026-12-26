@@ -66,11 +66,15 @@ class BalanceService:
                     (
                         CASE
                             WHEN t.account_id = ?
-                                AND t.transaction_type = 'income'
+                                AND t.transaction_type IN ('income', 'loan_proceeds')
                             THEN t.amount
 
                             WHEN t.account_id = ?
-                                AND t.transaction_type IN ('expense', 'transfer')
+                                AND t.transaction_type IN (
+                                    'expense',
+                                    'transfer',
+                                    'debt_principal_repayment'
+                                )
                             THEN -t.amount
 
                             WHEN t.destination_account_id = ?

@@ -104,6 +104,34 @@ class AccountRepository:
                     "after transactions have been recorded."
                 )
 
+        if existing.currency != account.currency:
+            has_schedules = self._connection.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM income_schedules
+                    WHERE receiving_account_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM expense_schedules
+                    WHERE paying_account_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM debts
+                    WHERE default_account_id = ?
+                )
+                """,
+                (account.id, account.id, account.id),
+            ).fetchone()[0]
+
+            if has_schedules:
+                raise ValueError(
+                    "Cannot change account currency while schedules or debts "
+                    "reference this account."
+                )
+
         self._connection.execute(
             """
             UPDATE accounts

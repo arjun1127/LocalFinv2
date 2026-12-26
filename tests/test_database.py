@@ -35,7 +35,7 @@ def test_database_initialization():
 
     info = get_database_info()
 
-    assert info["version"] == 4
+    assert info["version"] == 7
     assert info["sqlite_version"] is not None
     assert info["path"].endswith("finance.db")
 
@@ -74,7 +74,7 @@ def test_database_migration_is_idempotent():
 
     info = get_database_info()
 
-    assert info["version"] == 4
+    assert info["version"] == 7
 
 
 def test_database_file_created():

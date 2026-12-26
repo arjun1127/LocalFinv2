@@ -10,6 +10,8 @@ class TransactionType(StrEnum):
     INCOME = "income"
     EXPENSE = "expense"
     TRANSFER = "transfer"
+    LOAN_PROCEEDS = "loan_proceeds"
+    DEBT_PRINCIPAL_REPAYMENT = "debt_principal_repayment"
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +28,11 @@ class Transaction:
     created_at: datetime | None = None
     reversal_of_id: str | None = None
     corrects_transaction_id: str | None = None
+    income_source_id: str | None = None
+    income_occurrence_id: str | None = None
+    expense_occurrence_id: str | None = None
+    debt_id: str | None = None
+    debt_instalment_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.account_id, str) or not self.account_id.strip():
@@ -117,3 +124,64 @@ class Transaction:
 
         if self.reversal_of_id is not None and self.corrects_transaction_id is not None:
             raise ValueError("A transaction cannot be both a reversal and a correction")
+
+        for field_name, value in (
+            ("income_source_id", self.income_source_id),
+            ("income_occurrence_id", self.income_occurrence_id),
+            ("expense_occurrence_id", self.expense_occurrence_id),
+            ("debt_id", self.debt_id),
+            ("debt_instalment_id", self.debt_instalment_id),
+        ):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{field_name} must be a non-empty string or None")
+
+        if self.income_occurrence_id is not None and self.income_source_id is None:
+            raise ValueError("An income occurrence requires an income source")
+
+        if self.transaction_type != TransactionType.INCOME and (
+            self.income_source_id is not None or self.income_occurrence_id is not None
+        ):
+            raise ValueError("Only income transactions can reference income records")
+
+        if (
+            self.transaction_type != TransactionType.EXPENSE
+            and self.expense_occurrence_id is not None
+        ):
+            raise ValueError(
+                "Only expense transactions can reference expense occurrences"
+            )
+
+        if self.transaction_type in (
+            TransactionType.LOAN_PROCEEDS,
+            TransactionType.DEBT_PRINCIPAL_REPAYMENT,
+        ):
+            if self.category_id is not None:
+                raise ValueError(
+                    "Loan proceeds and principal repayments cannot have a category"
+                )
+            if self.debt_id is None:
+                raise ValueError(
+                    f"{self.transaction_type.value} transactions require a debt_id"
+                )
+
+        if (
+            self.transaction_type == TransactionType.LOAN_PROCEEDS
+            and self.debt_instalment_id is not None
+        ):
+            raise ValueError("Loan proceeds cannot reference a debt instalment")
+
+        if self.debt_instalment_id is not None and self.debt_id is None:
+            raise ValueError("A debt instalment requires a debt_id")
+
+        if self.transaction_type in (
+            TransactionType.INCOME,
+            TransactionType.TRANSFER,
+        ) and (self.debt_id is not None or self.debt_instalment_id is not None):
+            raise ValueError(
+                "Income and transfer transactions cannot reference debt records"
+            )
+
+        if self.expense_occurrence_id is not None and self.debt_id is not None:
+            raise ValueError(
+                "An expense cannot reference both an expense occurrence and a debt"
+            )

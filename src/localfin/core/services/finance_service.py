@@ -58,6 +58,11 @@ class FinanceService:
             transaction_date=reversal_date,
             description=f"Reversal of {original.id}: {reason.strip()}",
             reversal_of_id=original.id,
+            income_source_id=original.income_source_id,
+            income_occurrence_id=original.income_occurrence_id,
+            expense_occurrence_id=original.expense_occurrence_id,
+            debt_id=original.debt_id,
+            debt_instalment_id=original.debt_instalment_id,
         )
 
     def record_transaction(
@@ -157,12 +162,72 @@ class FinanceService:
             if self._transactions.get_correction_for(original.id) is not None:
                 raise ValueError("Transaction has already been corrected")
 
-            linked_replacement = replace(
-                replacement,
+            replacement_to_save = replacement
+
+            if (
+                original.transaction_type == TransactionType.INCOME
+                and replacement.transaction_type == TransactionType.INCOME
+                and replacement.income_source_id is None
+                and replacement.income_occurrence_id is None
+            ):
+                replacement_to_save = replace(
+                    replacement,
+                    income_source_id=original.income_source_id,
+                    income_occurrence_id=original.income_occurrence_id,
+                )
+            elif (
+                original.transaction_type == TransactionType.EXPENSE
+                and replacement.transaction_type == TransactionType.EXPENSE
+            ):
+                if (
+                    original.expense_occurrence_id is not None
+                    and replacement.expense_occurrence_id is None
+                    and replacement.debt_id is None
+                ):
+                    replacement_to_save = replace(
+                        replacement,
+                        expense_occurrence_id=original.expense_occurrence_id,
+                    )
+                elif (
+                    original.debt_id is not None
+                    and replacement.expense_occurrence_id is None
+                ):
+                    if replacement.debt_id is None and (
+                        replacement.debt_instalment_id is None
+                    ):
+                        replacement_to_save = replace(
+                            replacement,
+                            debt_id=original.debt_id,
+                            debt_instalment_id=original.debt_instalment_id,
+                        )
+                    elif (
+                        replacement.debt_id == original.debt_id
+                        and original.debt_instalment_id is not None
+                        and replacement.debt_instalment_id is None
+                    ):
+                        replacement_to_save = replace(
+                            replacement,
+                            debt_instalment_id=original.debt_instalment_id,
+                        )
+            elif (
+                original.transaction_type == TransactionType.DEBT_PRINCIPAL_REPAYMENT
+                and replacement.transaction_type
+                == TransactionType.DEBT_PRINCIPAL_REPAYMENT
+                and replacement.debt_id == original.debt_id
+                and original.debt_instalment_id is not None
+                and replacement.debt_instalment_id is None
+            ):
+                replacement_to_save = replace(
+                    replacement,
+                    debt_instalment_id=original.debt_instalment_id,
+                )
+
+            corrected = replace(
+                replacement_to_save,
                 corrects_transaction_id=original.id,
             )
             persisted_replacement = self._transactions.create(
-                linked_replacement,
+                corrected,
                 audit_reason=reason,
             )
 

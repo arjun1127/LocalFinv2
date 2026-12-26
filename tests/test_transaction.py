@@ -150,3 +150,67 @@ def test_transaction_cannot_be_both_reversal_and_correction():
             reversal_of_id="tx-1",
             corrects_transaction_id="tx-2",
         )
+
+
+def test_income_occurrence_requires_income_source():
+    with pytest.raises(ValueError, match="requires an income source"):
+        make_transaction(
+            transaction_type=TransactionType.INCOME,
+            income_occurrence_id="occurrence-001",
+        )
+
+
+def test_only_income_transactions_can_reference_income_records():
+    with pytest.raises(ValueError, match="Only income transactions"):
+        make_transaction(
+            transaction_type=TransactionType.EXPENSE,
+            income_source_id="source-001",
+        )
+
+    with pytest.raises(ValueError, match="Only income transactions"):
+        make_transaction(
+            transaction_type=TransactionType.TRANSFER,
+            category_id=None,
+            destination_account_id="account-002",
+            income_source_id="source-001",
+            income_occurrence_id="occurrence-001",
+        )
+
+
+def test_empty_income_references_rejected():
+    with pytest.raises(ValueError, match="income_source_id"):
+        make_transaction(
+            transaction_type=TransactionType.INCOME,
+            income_source_id="   ",
+        )
+
+    with pytest.raises(ValueError, match="income_occurrence_id"):
+        make_transaction(
+            transaction_type=TransactionType.INCOME,
+            income_source_id="source-001",
+            income_occurrence_id="   ",
+        )
+
+
+def test_only_expense_transactions_can_reference_expense_occurrence():
+    with pytest.raises(ValueError, match="Only expense transactions"):
+        make_transaction(
+            transaction_type=TransactionType.INCOME,
+            expense_occurrence_id="expense-occurrence-001",
+        )
+
+    with pytest.raises(ValueError, match="Only expense transactions"):
+        make_transaction(
+            transaction_type=TransactionType.TRANSFER,
+            category_id=None,
+            destination_account_id="account-002",
+            expense_occurrence_id="expense-occurrence-001",
+        )
+
+
+def test_empty_expense_occurrence_id_rejected():
+    with pytest.raises(ValueError, match="expense_occurrence_id"):
+        make_transaction(
+            transaction_type=TransactionType.EXPENSE,
+            expense_occurrence_id="   ",
+        )

@@ -35,3 +35,21 @@ KWD	1.250 KWD	1250
 1. Account — bank accounts, cash, wallets and investment accounts.
 2. Category — income and expense classifications.
 3. Transaction — income, expenses and transfers between accounts.
+
+
+### Income Model design 
+-incomeSource 
+-IncomeSchedule
+-IncomeOccurrence
+-IncomePaymentStatus
+
+### Recurrence service 
+How the date calculation works
+For example, if the original schedule starts on January 31, 2027:
+- February is calculated as month offset 1 from January 31.
+- March is calculated as month offset 2 from January 31.
+- April is calculated as month offset 3 from January 31.
+February's result never becomes the anchor for March.
+
+The same principle handles leap years. A schedule starting on February 29, 2028 will return February 28 in non-leap years and February 29 again in 2032.
+

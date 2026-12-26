@@ -4,12 +4,14 @@ from datetime import UTC, date, datetime
 import pytest
 
 from localfin.core.models.account import Account, AccountType
+from localfin.core.models.category import Category, CategoryType
 from localfin.core.models.transaction import Transaction, TransactionType
 from localfin.core.money import Money
 from localfin.core.services.balance_service import BalanceService
 from localfin.core.services.finance_service import FinanceService
 from localfin.db.migrations import run_migrations
 from localfin.db.repositories.accounts import AccountRepository
+from localfin.db.repositories.categories import CategoryRepository
 from localfin.db.repositories.errors import RecordNotFoundError
 from localfin.db.repositories.transactions import TransactionRepository
 
@@ -517,3 +519,184 @@ def test_historical_balance_reflects_reversal_date(finance_db):
 
     assert before_reversal.balance == Money.from_major("800.00", "INR")
     assert after_reversal.balance == Money.from_major("1000.00", "INR")
+
+
+def _seed_income_records(finance_db):
+    connection = finance_db["connection"]
+    category = Category("Salary", CategoryType.INCOME)
+    CategoryRepository(connection).create(category)
+
+    for source_id, schedule_id, occurrence_id in (
+        ("source-001", "schedule-001", "occurrence-001"),
+        ("source-002", "schedule-002", "occurrence-002"),
+    ):
+        connection.execute(
+            """
+            INSERT INTO income_sources (
+                id, name, source_type, description, is_active, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                source_id,
+                f"Employer {source_id}",
+                "employment",
+                "",
+                1,
+                "2026-12-01T10:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO income_schedules (
+                id, income_source_id, name, frequency, interval_count,
+                expected_amount, currency, category_id, receiving_account_id,
+                start_date, end_date, is_active, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                schedule_id,
+                source_id,
+                "Monthly Salary",
+                "monthly",
+                1,
+                500000,
+                "INR",
+                category.id,
+                finance_db["main"].id,
+                "2026-12-01",
+                None,
+                1,
+                "2026-12-01T10:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO income_occurrences (
+                id, schedule_id, due_date, expected_amount, currency, state, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                occurrence_id,
+                schedule_id,
+                "2026-12-31",
+                500000,
+                "INR",
+                "open",
+                "2026-12-01T10:00:00+00:00",
+            ),
+        )
+
+    return category
+
+
+def test_reverse_income_preserves_income_linkage(finance_db):
+    finance = finance_db["finance"]
+    category = _seed_income_records(finance_db)
+
+    original = Transaction(
+        account_id=finance_db["main"].id,
+        category_id=category.id,
+        transaction_type=TransactionType.INCOME,
+        amount=500000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+        income_source_id="source-001",
+        income_occurrence_id="occurrence-001",
+    )
+    finance.record_transaction(original)
+
+    reversal = finance.reverse_transaction(
+        original.id,
+        reason="Recorded twice",
+        reversal_date=date(2026, 12, 11),
+    )
+
+    assert reversal.income_source_id == "source-001"
+    assert reversal.income_occurrence_id == "occurrence-001"
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("1000.00", "INR")
+
+
+def test_correct_income_preserves_income_linkage_by_default(finance_db):
+    finance = finance_db["finance"]
+    category = _seed_income_records(finance_db)
+
+    original = Transaction(
+        account_id=finance_db["main"].id,
+        category_id=category.id,
+        transaction_type=TransactionType.INCOME,
+        amount=500000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+        income_source_id="source-001",
+        income_occurrence_id="occurrence-001",
+    )
+    finance.record_transaction(original)
+
+    replacement = Transaction(
+        account_id=finance_db["main"].id,
+        category_id=category.id,
+        transaction_type=TransactionType.INCOME,
+        amount=450000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+    )
+
+    reversal, corrected = finance.correct_transaction(
+        original.id,
+        replacement,
+        reason="Net salary after TDS",
+        correction_date=date(2026, 12, 12),
+    )
+
+    assert reversal.income_source_id == "source-001"
+    assert reversal.income_occurrence_id == "occurrence-001"
+    assert corrected.income_source_id == "source-001"
+    assert corrected.income_occurrence_id == "occurrence-001"
+    assert finance_db["balances"].get_balance(
+        finance_db["main"].id
+    ).balance == Money.from_major("5500.00", "INR")
+
+
+def test_correct_income_keeps_explicit_replacement_income_reference(finance_db):
+    finance = finance_db["finance"]
+    category = _seed_income_records(finance_db)
+
+    original = Transaction(
+        account_id=finance_db["main"].id,
+        category_id=category.id,
+        transaction_type=TransactionType.INCOME,
+        amount=500000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+        income_source_id="source-001",
+        income_occurrence_id="occurrence-001",
+    )
+    finance.record_transaction(original)
+
+    replacement = Transaction(
+        account_id=finance_db["main"].id,
+        category_id=category.id,
+        transaction_type=TransactionType.INCOME,
+        amount=500000,
+        currency="INR",
+        transaction_date=date(2026, 12, 10),
+        income_source_id="source-002",
+        income_occurrence_id="occurrence-002",
+    )
+
+    reversal, corrected = finance.correct_transaction(
+        original.id,
+        replacement,
+        reason="Assigned to wrong employer",
+        correction_date=date(2026, 12, 12),
+    )
+
+    assert reversal.income_source_id == "source-001"
+    assert reversal.income_occurrence_id == "occurrence-001"
+    assert corrected.income_source_id == "source-002"
+    assert corrected.income_occurrence_id == "occurrence-002"

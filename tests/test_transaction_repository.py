@@ -417,3 +417,229 @@ def test_cannot_correct_already_reversed_transaction(finance_db):
 
     with pytest.raises(ValueError, match="reversed transaction cannot be corrected"):
         repository.create(correction, audit_reason="Replace amount")
+
+
+def _seed_income_occurrence(
+    finance_db,
+    *,
+    source_id: str = "source-001",
+    schedule_id: str = "schedule-001",
+    occurrence_id: str = "occurrence-001",
+    category_id: str | None = None,
+    account_id: str | None = None,
+    currency: str = "INR",
+    expected_amount: int = 500000,
+) -> tuple[str, str]:
+    connection = finance_db["connection"]
+    cat_id = category_id or finance_db["salary"].id
+    acc_id = account_id or finance_db["main"].id
+
+    connection.execute(
+        """
+        INSERT INTO income_sources (
+            id, name, source_type, description, is_active, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            source_id,
+            f"Source {source_id}",
+            "employment",
+            "",
+            1,
+            "2026-12-01T10:00:00+00:00",
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO income_schedules (
+            id, income_source_id, name, frequency, interval_count,
+            expected_amount, currency, category_id, receiving_account_id,
+            start_date, end_date, is_active, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            schedule_id,
+            source_id,
+            "Monthly Salary",
+            "monthly",
+            1,
+            expected_amount,
+            currency,
+            cat_id,
+            acc_id,
+            "2026-12-01",
+            None,
+            1,
+            "2026-12-01T10:00:00+00:00",
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO income_occurrences (
+            id, schedule_id, due_date, expected_amount, currency, state, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            occurrence_id,
+            schedule_id,
+            "2026-12-31",
+            expected_amount,
+            currency,
+            "open",
+            "2026-12-01T10:00:00+00:00",
+        ),
+    )
+    return source_id, occurrence_id
+
+
+def test_transaction_can_be_linked_to_income_source(finance_db):
+    source_id, _ = _seed_income_occurrence(finance_db)
+
+    transaction = Transaction(
+        account_id=finance_db["main"].id,
+        category_id=finance_db["salary"].id,
+        transaction_type=TransactionType.INCOME,
+        amount=5000000,
+        currency="INR",
+        transaction_date=date(2026, 12, 31),
+        income_source_id=source_id,
+    )
+
+    repository = finance_db["transactions"]
+    repository.create(transaction)
+
+    retrieved = repository.get_by_id(transaction.id)
+
+    assert retrieved is not None
+    assert retrieved.income_source_id == source_id
+    assert retrieved.income_occurrence_id is None
+
+
+def test_income_transaction_persists_linkage_and_audit_snapshot(finance_db):
+    repository = finance_db["transactions"]
+    source_id, occurrence_id = _seed_income_occurrence(finance_db)
+
+    transaction = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+        amount=500000,
+        description="December salary",
+        income_source_id=source_id,
+        income_occurrence_id=occurrence_id,
+    )
+    repository.create(transaction)
+
+    retrieved = repository.get_by_id(transaction.id)
+    assert retrieved == transaction
+    assert retrieved is not None
+    assert retrieved.income_source_id == source_id
+    assert retrieved.income_occurrence_id == occurrence_id
+
+    history = repository.get_audit_history(transaction.id)
+    snapshot = json.loads(history[0]["snapshot_json"])
+    assert snapshot["income_source_id"] == source_id
+    assert snapshot["income_occurrence_id"] == occurrence_id
+
+
+def test_missing_income_source_or_occurrence_rejected(finance_db):
+    repository = finance_db["transactions"]
+
+    missing_source = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+        income_source_id="missing-source",
+    )
+    with pytest.raises(RecordNotFoundError, match="Income source not found"):
+        repository.create(missing_source)
+
+    source_id, _ = _seed_income_occurrence(finance_db)
+    missing_occurrence = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+        income_source_id=source_id,
+        income_occurrence_id="missing-occurrence",
+    )
+    with pytest.raises(RecordNotFoundError, match="Income occurrence not found"):
+        repository.create(missing_occurrence)
+
+
+def test_income_occurrence_mismatch_rejected(finance_db):
+    repository = finance_db["transactions"]
+    source_id, occurrence_id = _seed_income_occurrence(finance_db)
+    other_source_id, _ = _seed_income_occurrence(
+        finance_db,
+        source_id="source-002",
+        schedule_id="schedule-002",
+        occurrence_id="occurrence-002",
+    )
+
+    extra_category = Category("Bonus", CategoryType.INCOME)
+    finance_db["categories"].create(extra_category)
+
+    wrong_source = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+        income_source_id=other_source_id,
+        income_occurrence_id=occurrence_id,
+    )
+    with pytest.raises(ValueError, match="does not belong"):
+        repository.create(wrong_source)
+
+    wrong_currency = make_expense(
+        finance_db,
+        account_id=finance_db["yen"].id,
+        currency="JPY",
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+        income_source_id=source_id,
+        income_occurrence_id=occurrence_id,
+    )
+    with pytest.raises(ValueError, match="currency"):
+        repository.create(wrong_currency)
+
+    wrong_category = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=extra_category.id,
+        income_source_id=source_id,
+        income_occurrence_id=occurrence_id,
+    )
+    with pytest.raises(ValueError, match="category"):
+        repository.create(wrong_category)
+
+
+def test_reversal_must_match_income_references(finance_db):
+    repository = finance_db["transactions"]
+    source_id, occurrence_id = _seed_income_occurrence(finance_db)
+
+    original = make_expense(
+        finance_db,
+        transaction_type=TransactionType.INCOME,
+        category_id=finance_db["salary"].id,
+        amount=500000,
+        income_source_id=source_id,
+        income_occurrence_id=occurrence_id,
+    )
+    repository.create(original)
+
+    bad_reversal = Transaction(
+        account_id=original.account_id,
+        category_id=original.category_id,
+        transaction_type=original.transaction_type,
+        amount=original.amount,
+        currency=original.currency,
+        transaction_date=date(2026, 12, 18),
+        reversal_of_id=original.id,
+        income_source_id=source_id,
+        income_occurrence_id=None,
+    )
+
+    with pytest.raises(ValueError, match="financial details"):
+        repository.create(bad_reversal, audit_reason="Missing occurrence link")

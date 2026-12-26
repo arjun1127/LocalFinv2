@@ -45,9 +45,14 @@ class TransactionRepository:
                 created_at,
                 destination_account_id,
                 reversal_of_id,
-                corrects_transaction_id
+                corrects_transaction_id,
+                income_source_id,
+                income_occurrence_id,
+                expense_occurrence_id,
+                debt_id,
+                debt_instalment_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 transaction.id,
@@ -62,6 +67,11 @@ class TransactionRepository:
                 transaction.destination_account_id,
                 transaction.reversal_of_id,
                 transaction.corrects_transaction_id,
+                transaction.income_source_id,
+                transaction.income_occurrence_id,
+                transaction.expense_occurrence_id,
+                transaction.debt_id,
+                transaction.debt_instalment_id,
             ),
         )
 
@@ -127,6 +137,143 @@ class TransactionRepository:
         ).fetchone()
 
         return self._to_model(row) if row else None
+
+    def list_active_income_payments_for_occurrence(
+        self,
+        occurrence_id: str,
+    ) -> list[Transaction]:
+        """Return effective income payments linked to an occurrence.
+
+        A payment is effective when:
+        - It is an income transaction.
+        - It is not itself a reversal.
+        - No transaction reverses it.
+
+        A correction replacement counts as the effective payment.
+        The original payment is excluded because it has been reversed.
+        """
+        if not isinstance(occurrence_id, str) or not occurrence_id.strip():
+            raise ValueError("occurrence_id must be a non-empty string")
+
+        rows = self._connection.execute(
+            """
+            SELECT t.*
+            FROM transactions AS t
+            WHERE t.income_occurrence_id = ?
+              AND t.transaction_type = ?
+              AND t.reversal_of_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM transactions AS r
+                  WHERE r.reversal_of_id = t.id
+              )
+            ORDER BY t.created_at ASC, t.id ASC
+            """,
+            (occurrence_id, TransactionType.INCOME.value),
+        ).fetchall()
+
+        return [self._to_model(row) for row in rows]
+
+    def list_active_expense_payments_for_occurrence(
+        self,
+        occurrence_id: str,
+    ) -> list[Transaction]:
+        """Return effective expense payments linked to an occurrence.
+
+        A payment is effective when:
+        - It is an expense transaction.
+        - It is not itself a reversal.
+        - No transaction reverses it.
+
+        Unlike income, an expense occurrence may have multiple effective
+        payments (for example, partial payments or installments).
+        """
+        if not isinstance(occurrence_id, str) or not occurrence_id.strip():
+            raise ValueError("occurrence_id must be a non-empty string")
+
+        rows = self._connection.execute(
+            """
+            SELECT t.*
+            FROM transactions AS t
+            WHERE t.expense_occurrence_id = ?
+              AND t.transaction_type = ?
+              AND t.reversal_of_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM transactions AS r
+                  WHERE r.reversal_of_id = t.id
+              )
+            ORDER BY t.created_at ASC, t.id ASC
+            """,
+            (occurrence_id, TransactionType.EXPENSE.value),
+        ).fetchall()
+
+        return [self._to_model(row) for row in rows]
+
+    def list_active_debt_transactions(
+        self,
+        debt_id: str,
+        *,
+        as_of: date | None = None,
+    ) -> list[Transaction]:
+        """Return effective (non-reversed, non-reversal) transactions linked to a debt."""
+        if not isinstance(debt_id, str) or not debt_id.strip():
+            raise ValueError("debt_id must be a non-empty string")
+
+        self._validate_date_filter(as_of, "as_of")
+
+        query = """
+            SELECT t.*
+            FROM transactions AS t
+            WHERE t.debt_id = ?
+              AND t.reversal_of_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM transactions AS r
+                  WHERE r.reversal_of_id = t.id
+              )
+        """
+        parameters: list[str] = [debt_id]
+
+        if as_of is not None:
+            query += " AND t.transaction_date <= ?"
+            parameters.append(as_of.isoformat())
+
+        query += " ORDER BY t.transaction_date ASC, t.created_at ASC, t.id ASC"
+
+        rows = self._connection.execute(query, parameters).fetchall()
+        return [self._to_model(row) for row in rows]
+
+    def list_active_debt_instalment_payments(
+        self,
+        instalment_id: str,
+    ) -> list[Transaction]:
+        """Return effective principal and interest payments linked to an instalment."""
+        if not isinstance(instalment_id, str) or not instalment_id.strip():
+            raise ValueError("instalment_id must be a non-empty string")
+
+        rows = self._connection.execute(
+            """
+            SELECT t.*
+            FROM transactions AS t
+            WHERE t.debt_instalment_id = ?
+              AND t.transaction_type IN (?, ?)
+              AND t.reversal_of_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM transactions AS r
+                  WHERE r.reversal_of_id = t.id
+              )
+            ORDER BY t.transaction_date ASC, t.created_at ASC, t.id ASC
+            """,
+            (
+                instalment_id,
+                TransactionType.DEBT_PRINCIPAL_REPAYMENT.value,
+                TransactionType.EXPENSE.value,
+            ),
+        ).fetchall()
+
+        return [self._to_model(row) for row in rows]
 
     def get_audit_history(self, transaction_id: str) -> list[sqlite3.Row]:
         return self._connection.execute(
@@ -264,14 +411,33 @@ class TransactionRepository:
             if self.get_reversal_for(original.id) is not None:
                 raise ValueError("Transaction has already been reversed")
 
-            if (
-                transaction.account_id != original.account_id
-                or transaction.destination_account_id != original.destination_account_id
-                or transaction.category_id != original.category_id
-                or transaction.transaction_type != original.transaction_type
-                or transaction.amount != original.amount
-                or transaction.currency != original.currency
-            ):
+            original_details = (
+                original.account_id,
+                original.destination_account_id,
+                original.category_id,
+                original.transaction_type,
+                original.amount,
+                original.currency,
+                original.income_source_id,
+                original.income_occurrence_id,
+                original.expense_occurrence_id,
+                original.debt_id,
+                original.debt_instalment_id,
+            )
+            reversal_details = (
+                transaction.account_id,
+                transaction.destination_account_id,
+                transaction.category_id,
+                transaction.transaction_type,
+                transaction.amount,
+                transaction.currency,
+                transaction.income_source_id,
+                transaction.income_occurrence_id,
+                transaction.expense_occurrence_id,
+                transaction.debt_id,
+                transaction.debt_instalment_id,
+            )
+            if reversal_details != original_details:
                 raise ValueError(
                     "Reversal must match the original transaction's financial details"
                 )
@@ -349,6 +515,11 @@ class TransactionRepository:
                 ),
                 "reversal_of_id": transaction.reversal_of_id,
                 "corrects_transaction_id": transaction.corrects_transaction_id,
+                "income_source_id": transaction.income_source_id,
+                "income_occurrence_id": transaction.income_occurrence_id,
+                "expense_occurrence_id": transaction.expense_occurrence_id,
+                "debt_id": transaction.debt_id,
+                "debt_instalment_id": transaction.debt_instalment_id,
             },
             sort_keys=True,
         )
@@ -414,6 +585,132 @@ class TransactionRepository:
             if destination["currency"] != transaction.currency:
                 raise ValueError("Cross-currency transfers are not supported yet")
 
+        if transaction.income_source_id is not None:
+            source = self._connection.execute(
+                """
+                SELECT id
+                FROM income_sources
+                WHERE id = ?
+                """,
+                (transaction.income_source_id,),
+            ).fetchone()
+
+            if source is None:
+                raise RecordNotFoundError(
+                    f"Income source not found: {transaction.income_source_id}"
+                )
+
+        if transaction.income_occurrence_id is not None:
+            occurrence = self._connection.execute(
+                """
+                SELECT
+                    o.currency,
+                    s.income_source_id,
+                    s.category_id
+                FROM income_occurrences AS o
+                JOIN income_schedules AS s
+                    ON s.id = o.schedule_id
+                WHERE o.id = ?
+                """,
+                (transaction.income_occurrence_id,),
+            ).fetchone()
+
+            if occurrence is None:
+                raise RecordNotFoundError(
+                    f"Income occurrence not found: {transaction.income_occurrence_id}"
+                )
+
+            if occurrence["income_source_id"] != transaction.income_source_id:
+                raise ValueError(
+                    "Income occurrence does not belong to the specified income source"
+                )
+
+            if occurrence["currency"] != transaction.currency:
+                raise ValueError(
+                    "Transaction currency must match the income occurrence currency"
+                )
+
+            if occurrence["category_id"] != transaction.category_id:
+                raise ValueError(
+                    "Transaction category must match the income schedule category"
+                )
+
+        if transaction.expense_occurrence_id is not None:
+            expense_occurrence = self._connection.execute(
+                """
+                SELECT
+                    o.currency,
+                    s.category_id
+                FROM expense_occurrences AS o
+                JOIN expense_schedules AS s
+                    ON s.id = o.schedule_id
+                WHERE o.id = ?
+                """,
+                (transaction.expense_occurrence_id,),
+            ).fetchone()
+
+            if expense_occurrence is None:
+                raise RecordNotFoundError(
+                    f"Expense occurrence not found: {transaction.expense_occurrence_id}"
+                )
+
+            if expense_occurrence["currency"] != transaction.currency:
+                raise ValueError(
+                    "Transaction currency must match the expense occurrence currency"
+                )
+
+            if expense_occurrence["category_id"] != transaction.category_id:
+                raise ValueError(
+                    "Transaction category must match the expense schedule category"
+                )
+
+        if transaction.debt_id is not None:
+            debt = self._connection.execute(
+                """
+                SELECT currency
+                FROM debts
+                WHERE id = ?
+                """,
+                (transaction.debt_id,),
+            ).fetchone()
+
+            if debt is None:
+                raise RecordNotFoundError(f"Debt not found: {transaction.debt_id}")
+
+            if debt["currency"] != transaction.currency:
+                raise ValueError("Transaction currency must match the debt currency")
+
+            if (
+                transaction.transaction_type == TransactionType.EXPENSE
+                and transaction.category_id is None
+            ):
+                raise ValueError("Interest payments require an expense category")
+
+        if transaction.debt_instalment_id is not None:
+            instalment = self._connection.execute(
+                """
+                SELECT debt_id, currency
+                FROM debt_instalments
+                WHERE id = ?
+                """,
+                (transaction.debt_instalment_id,),
+            ).fetchone()
+
+            if instalment is None:
+                raise RecordNotFoundError(
+                    f"Debt instalment not found: {transaction.debt_instalment_id}"
+                )
+
+            if instalment["debt_id"] != transaction.debt_id:
+                raise ValueError(
+                    "Debt instalment does not belong to the specified debt"
+                )
+
+            if instalment["currency"] != transaction.currency:
+                raise ValueError(
+                    "Transaction currency must match the debt instalment currency"
+                )
+
     @staticmethod
     def _validate_date_filter(value: date | None, field_name: str) -> None:
         if value is not None and (
@@ -436,4 +733,9 @@ class TransactionRepository:
             destination_account_id=row["destination_account_id"],
             reversal_of_id=row["reversal_of_id"],
             corrects_transaction_id=row["corrects_transaction_id"],
+            income_source_id=row["income_source_id"],
+            income_occurrence_id=row["income_occurrence_id"],
+            expense_occurrence_id=row["expense_occurrence_id"],
+            debt_id=row["debt_id"],
+            debt_instalment_id=row["debt_instalment_id"],
         )

@@ -109,6 +109,32 @@ class CategoryRepository:
                     "have been assigned to it."
                 )
 
+            has_schedules = self._connection.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM income_schedules
+                    WHERE category_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM expense_schedules
+                    WHERE category_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM debts
+                    WHERE interest_category_id = ?
+                )
+                """,
+                (category.id, category.id, category.id),
+            ).fetchone()[0]
+
+            if has_schedules:
+                raise ValueError(
+                    "Cannot change category type while schedules or debts reference it."
+                )
+
         self._connection.execute(
             """
             UPDATE categories
